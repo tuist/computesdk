@@ -83,6 +83,28 @@ describe('Tuist size classes', () => {
 });
 
 describe('Tuist requests', () => {
+  it('sends name as is and only string metadata as labels', async () => {
+    const { calls, provider } = stubApi();
+    await provider.instances.create({ name: 'Bench-1', metadata: { run: '42', attempt: 3, tag: 'x' } });
+    await provider.instances.create({ metadata: { attempt: 3 } });
+    expect(calls[0].body).toMatchObject({ name: 'Bench-1', labels: { run: '42', tag: 'x' } });
+    expect(calls[1].body).not.toHaveProperty('name');
+    expect(calls[1].body).not.toHaveProperty('labels');
+  });
+
+  it('reports a taken name as already existing without retrying', async () => {
+    const fetch = vi.fn(async () =>
+      Response.json({ code: 'name_taken', message: 'Name "bench" is used by sandbox 2222.' }, { status: 409 }),
+    );
+    const provider = tuist({ token: 't', accountHandle: 'acme', fetch: fetch as unknown as typeof globalThis.fetch });
+    await expect(provider.instances.create({ name: 'bench' })).rejects.toMatchObject({
+      status: 409,
+      code: 'name_taken',
+      message: expect.stringMatching(/"bench" already exists.*sandbox 2222/),
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
   it('sends timeout as a lifetime in seconds within the API range', async () => {
     const { calls, provider } = stubApi();
     await provider.instances.create({ timeout: 90_000 });

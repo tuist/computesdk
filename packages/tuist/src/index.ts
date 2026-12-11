@@ -53,6 +53,8 @@ export interface TuistSandboxRecord {
   lifetime_seconds?: number | null;
   expires_at?: string | null;
   error_message?: string | null;
+  name?: string | null;
+  labels?: Record<string, string>;
   inserted_at: string;
 }
 
@@ -354,12 +356,30 @@ function lifetimeSeconds(ms: number): number {
   return Math.min(MAX_LIFETIME_SECONDS, Math.max(MIN_LIFETIME_SECONDS, Math.ceil(ms / 1000)));
 }
 
+/**
+ * Tuist labels are string to string, so only string `metadata` values become
+ * labels; other values are dropped.
+ */
+function labelsOf(metadata: Record<string, unknown> | undefined): Record<string, string> | undefined {
+  if (!metadata) return undefined;
+  const labels = Object.fromEntries(Object.entries(metadata).filter(([, value]) => typeof value === 'string'));
+  return Object.keys(labels).length > 0 ? (labels as Record<string, string>) : undefined;
+}
+
 async function createSandbox(client: TuistClient, body: Record<string, unknown>): Promise<TuistSandboxRecord> {
   const giveUpAt = Date.now() + RATE_LIMIT_BUDGET_MS;
   while (true) {
     try {
       return await client.request<TuistSandboxRecord>('POST', '', body);
     } catch (error) {
+      // Names are unique per account among sandboxes not yet deleted.
+      if (error instanceof TuistAPIError && error.code === 'name_taken') {
+        throw new TuistAPIError(
+          `Tuist sandbox name "${body.name}" already exists: ${error.message}`,
+          error.status,
+          error.code,
+        );
+      }
       // Only the per-minute create limit clears in seconds. A busy fleet
       // (503) or an account or member at its limit (429 with a five-minute
       // `retry-after`) is thrown at once so ComputeSDK falls back.
@@ -426,6 +446,8 @@ const provider = defineProvider<TuistSandbox, TuistConfig>({
         const body = Object.fromEntries(
           Object.entries({
             platform,
+            name: options.name,
+            labels: labelsOf(options.metadata),
             template: options.templateId ?? options.template,
             xcode_version: options.xcodeVersion,
             os_version: options.osVersion,
@@ -498,6 +520,8 @@ const provider = defineProvider<TuistSandbox, TuistConfig>({
             memoryMb: record.memory_mb,
             workspaceGb: record.workspace_gb,
             expiresAt: record.expires_at,
+            name: record.name ?? undefined,
+            labels: record.labels ?? {},
           },
         };
       },

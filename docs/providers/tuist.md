@@ -116,5 +116,6 @@ Every Linux sandbox boots with 16 vCPUs and bursts into idle cores past its guar
 
 - `getUrl()` works only on macOS sandboxes and returns a members-only URL: viewers sign in to Tuist. Linux sandboxes have no port URLs yet.
 - Non-streaming commands return at most 1 MiB of stdout and stderr each; stream larger output.
+- `name` must be unique among the account's sandboxes that aren't deleted; a taken name fails with a `name_taken` error. Only string `metadata` values are kept, as labels.
 - `snapshotId` is not supported. macOS sandboxes can boot from a repository prebuild with `repository`.
 - `timeout` sets the sandbox lifetime, from 5 minutes to 24 hours (default 2 hours). When it ends the sandbox is paused and archived, keeping its files.
