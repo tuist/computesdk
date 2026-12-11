@@ -526,15 +526,19 @@ const provider = defineProvider<TuistSandbox, TuistConfig>({
         };
       },
 
-      getUrl: async (sandbox, { port, protocol, public: isPublic }) => {
-        if ((sandbox.record.platform ?? 'linux') !== 'darwin') {
-          throw new Error('Tuist exposes ports only on macOS sandboxes; Linux sandboxes have no port URLs yet.');
-        }
-        if (isPublic) {
-          throw new Error('Tuist port URLs are members-only: viewers sign in to Tuist, so public URLs are not supported.');
-        }
-        const exposed = await sandbox.client.request<{ url: string }>('PUT', `/${sandbox.record.id}/ports/${port}`);
-        return protocol === 'ws' || protocol === 'wss' ? exposed.url.replace(/^https:/, 'wss:') : exposed.url;
+      replacesUrlTokens: true,
+
+      getUrl: async (sandbox, { port, protocol, public: isPublic, newToken }) => {
+        // `access_url` carries the port's access token, so a program can open a
+        // members-only URL without signing in. Visibility is sent every time
+        // because the API otherwise keeps an earlier exposure's.
+        const visibility = isPublic ? 'public' : 'members';
+        const exposed = await sandbox.client.request<{ url: string; access_url: string }>(
+          'PUT',
+          `/${sandbox.record.id}/ports/${encodeURIComponent(port)}?visibility=${visibility}${newToken ? '&rotate_token=true' : ''}`,
+        );
+        const url = exposed.access_url ?? exposed.url;
+        return protocol === 'ws' || protocol === 'wss' ? url.replace(/^https:/, 'wss:') : url;
       },
 
       pause: async (sandbox) => {

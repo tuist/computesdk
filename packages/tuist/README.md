@@ -104,11 +104,11 @@ Every Linux sandbox boots with 16 vCPUs and bursts into idle cores past its guar
 - `pause()` / `resume()` keep memory and running processes.
 - `extendLifetime(ms)` restarts the lifetime from now.
 - `list()` pages through every sandbox of the account.
+- `getUrl({ port })` exposes the port over HTTPS and returns a URL that carries the port's access token, so programs open it without signing in. Treat it as a secret. `getUrl({ port, public: true })` makes a link anyone can open, and `newToken: true` revokes the old token and returns a URL with a new one.
 - `name` names the sandbox, unique per account until it is deleted; a taken name fails with a `name_taken` error that says it already exists. Names start with a letter or digit and use letters, digits, `.`, `_` and `-`, up to 128 characters.
 - String values of `metadata` become Tuist labels (up to 32); other values are dropped. Names and labels can't be changed after create.
 
 ## Limitations
 
-- `getUrl()` works only on macOS sandboxes, and the URL is members-only: viewers sign in to Tuist. Linux sandboxes have no port URLs yet, and public URLs are not supported.
 - `exec` caps stdout and stderr at 1 MiB each. Use streaming for commands with more output.
 - No snapshots of arbitrary sandboxes: `snapshotId` is refused. macOS sandboxes can boot from a repository prebuild instead.

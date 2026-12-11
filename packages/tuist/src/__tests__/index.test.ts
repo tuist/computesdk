@@ -9,7 +9,6 @@ runProviderTestSuite({
   supportsFilesystem: true,
   supportsStreaming: true,
   supportsProcesses: true,
-  // Linux sandboxes have no port URLs yet; macOS ones are members-only.
-  supportsGetUrl: false,
+  supportsGetUrl: true,
   skipIntegration,
 });

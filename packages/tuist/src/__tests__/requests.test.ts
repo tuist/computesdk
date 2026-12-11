@@ -83,6 +83,28 @@ describe('Tuist size classes', () => {
 });
 
 describe('Tuist requests', () => {
+  it('returns the tokened port URL and sets the requested visibility each time', async () => {
+    const calls: string[] = [];
+    const fetch = vi.fn(async (url: string, init: RequestInit = {}) => {
+      calls.push(`${init.method ?? 'GET'} ${url}`);
+      if (String(url).endsWith('/sandboxes')) return Response.json(record(), { status: 201 });
+      return Response.json({
+        url: 'https://p3000-abc.tuist.run',
+        access_url: 'https://p3000-abc.tuist.run/?tuist_port_token=secret',
+      });
+    });
+    const provider = tuist({ token: 't', accountHandle: 'acme', baseUrl: 'https://tuist.test', fetch: fetch as unknown as typeof globalThis.fetch });
+    const sandbox = await provider.instances.create();
+    expect(await sandbox.getUrl({ port: 3000 })).toBe('https://p3000-abc.tuist.run/?tuist_port_token=secret');
+    expect(await sandbox.getUrl({ port: 3000, protocol: 'wss', public: true, newToken: true })).toBe(
+      'wss://p3000-abc.tuist.run/?tuist_port_token=secret',
+    );
+    expect(calls.slice(1)).toEqual([
+      'PUT https://tuist.test/api/accounts/acme/sandboxes/11111111-1111-1111-1111-111111111111/ports/3000?visibility=members',
+      'PUT https://tuist.test/api/accounts/acme/sandboxes/11111111-1111-1111-1111-111111111111/ports/3000?visibility=public&rotate_token=true',
+    ]);
+  });
+
   it('sends name as is and only string metadata as labels', async () => {
     const { calls, provider } = stubApi();
     await provider.instances.create({ name: 'Bench-1', metadata: { run: '42', attempt: 3, tag: 'x' } });
