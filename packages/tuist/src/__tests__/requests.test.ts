@@ -11,6 +11,8 @@
  * - create `envs` dropped from later commands, or env/cwd applied only to the
  *   first part of a compound command.
  * - A missing sandbox throws from getById/destroy instead of null/no-op.
+ * - A create from a snapshot sends fields the snapshot fixes (the API refuses
+ *   them), or a snapshot list stops at its first page or ignores instanceId.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { tuist } from '../index';
@@ -178,5 +180,64 @@ describe('Tuist requests', () => {
     const { provider } = stubApi();
     expect(await provider.instances.getById('missing')).toBeNull();
     await expect(provider.instances.destroy('missing')).resolves.toBeUndefined();
+  });
+});
+
+describe('Tuist snapshots', () => {
+  const snap = (id: string, sandbox_id: string, status = 'ready') => ({
+    id, name: null, sandbox_id, platform: 'linux', template: 'default', workspace_gb: 10,
+    status, size_bytes: 1024, created_at: '2026-12-11T00:00:00Z', expires_at: '2026-12-18T00:00:00Z',
+  });
+
+  function stubSnapshots() {
+    const calls: Array<{ method: string; path: string; body: any }> = [];
+    let reads = 0;
+    const fetch = vi.fn(async (url: string, init: RequestInit = {}) => {
+      const method = init.method ?? 'GET';
+      const { pathname, searchParams } = new URL(String(url));
+      const path = pathname.replace('/api/accounts/acme/sandboxes', '');
+      calls.push({ method, path, body: typeof init.body === 'string' ? JSON.parse(init.body) : undefined });
+      if (method === 'POST' && path === '') return Response.json(record(), { status: 201 });
+      if (method === 'POST' && path.endsWith('/snapshots')) return Response.json(snap('s-new', 'sb-1', 'saving'), { status: 201 });
+      if (method === 'GET' && path === '/snapshots') {
+        const page = Number(searchParams.get('page'));
+        return Response.json({
+          snapshots: page === 1 ? [snap('s-1', 'sb-1'), snap('s-2', 'sb-2')] : [snap('s-3', 'sb-1')],
+          pagination_metadata: { has_next_page: page === 1 },
+        });
+      }
+      if (method === 'GET' && path === '/snapshots/s-new') return Response.json(snap('s-new', 'sb-1', ++reads < 2 ? 'saving' : 'ready'));
+      if (path === '/snapshots/gone') return Response.json({ code: 'not_found', message: 'Not found.' }, { status: 404 });
+      return new Response(null, { status: 204 });
+    });
+    const provider = tuist({ token: 't', accountHandle: 'acme', baseUrl: 'https://tuist.test', fetch: fetch as unknown as typeof globalThis.fetch });
+    return { calls, provider, reads: () => reads };
+  }
+
+  it('creates a sandbox from a snapshot without the fields the snapshot fixes', async () => {
+    const { calls, provider } = stubSnapshots();
+    await provider.instances.create({ snapshotId: 's-1', timeout: 600_000 });
+    expect(calls[0].body).toEqual({ snapshot_id: 's-1', lifetime_seconds: 600, wait_for_capacity: false });
+    await expect(provider.instances.create({ snapshotId: 's-1', templateId: 'default' })).rejects.toThrow(/templateId/);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('snapshots an instance by name, waits until ready, lists across pages and deletes idempotently', async () => {
+    const { calls, provider: p, reads } = stubSnapshots();
+    const provider = { snapshot: p.snapshot! };
+    const created = await provider.snapshot.create('sb-1', { name: 'base', metadata: { a: 'b' } });
+    expect(calls[0]).toMatchObject({ method: 'POST', path: '/sb-1/snapshots', body: { name: 'base' } });
+    expect(created).toMatchObject({ id: 's-new', provider: 'tuist', metadata: { instanceId: 'sb-1', status: 'saving' } });
+
+    await provider.snapshot.waitUntilReady!('s-new', { timeoutMs: 10_000 });
+    expect(reads()).toBe(2);
+
+    expect((await provider.snapshot.list()).map((s) => s.id)).toEqual(['s-1', 's-2', 's-3']);
+    expect((await provider.snapshot.list({ instanceId: 'sb-1' })).map((s) => s.id)).toEqual(['s-1', 's-3']);
+    expect((await provider.snapshot.list({ limit: 1 })).map((s) => s.id)).toEqual(['s-1']);
+
+    await provider.snapshot.delete('s-1');
+    await expect(provider.snapshot.delete('gone')).resolves.toBeUndefined();
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.path)).toEqual(['/snapshots/s-1', '/snapshots/gone']);
   });
 });

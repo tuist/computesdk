@@ -12,9 +12,12 @@ import type { InstanceSizeSupport } from '@computesdk/provider';
 import type {
   CommandResult,
   CreateInstanceOptions,
+  CreateSnapshotOptions,
   FileEntry,
   InstanceInfo,
+  ListSnapshotsOptions,
   RunCommandOptions,
+  Snapshot,
 } from 'computesdk';
 
 export type TuistPlatform = 'linux' | 'darwin';
@@ -56,6 +59,20 @@ export interface TuistSandboxRecord {
   name?: string | null;
   labels?: Record<string, string>;
   inserted_at: string;
+}
+
+/** A snapshot as the Tuist API returns it: a sandbox's disks, without memory. */
+export interface TuistSnapshotRecord {
+  id: string;
+  name: string | null;
+  sandbox_id: string;
+  platform: TuistPlatform;
+  template: string;
+  workspace_gb: number;
+  status: 'saving' | 'ready';
+  size_bytes: number | null;
+  created_at: string;
+  expires_at: string;
 }
 
 /** The native handle ComputeSDK passes back to every instance method. */
@@ -400,6 +417,28 @@ async function getSandbox(client: TuistClient, id: string): Promise<TuistSandbox
   }
 }
 
+function toSnapshot(record: TuistSnapshotRecord): Snapshot {
+  return {
+    id: record.id,
+    provider: 'tuist',
+    createdAt: new Date(record.created_at),
+    metadata: {
+      name: record.name,
+      instanceId: record.sandbox_id,
+      platform: record.platform,
+      template: record.template,
+      workspaceGb: record.workspace_gb,
+      status: record.status,
+      sizeBytes: record.size_bytes,
+      expiresAt: record.expires_at,
+    },
+  };
+}
+
+// A snapshot takes its platform, template and disk from its sandbox, so the
+// API refuses these next to `snapshot_id`.
+const SNAPSHOT_FIXED_OPTIONS = ['platform', 'templateId', 'template', 'xcodeVersion', 'osVersion', 'repository', 'workspaceGb'] as const;
+
 const provider = defineProvider<TuistSandbox, TuistConfig>({
   name: 'tuist',
   sizes: (config, profile, options): InstanceSizeSupport => {
@@ -438,14 +477,18 @@ const provider = defineProvider<TuistSandbox, TuistConfig>({
   methods: {
     instances: {
       create: async (config, options = {}) => {
-        if (options.snapshotId !== undefined) {
-          throw new Error('Tuist cannot restore arbitrary snapshots; pass templateId, or repository for a macOS prebuild.');
-        }
         const client = new TuistClient(config);
-        const platform = platformOf(config, options);
+        const fromSnapshot = options.snapshotId !== undefined;
+        if (fromSnapshot) {
+          const fixed = SNAPSHOT_FIXED_OPTIONS.filter((key) => (options as Record<string, unknown>)[key] !== undefined);
+          if (fixed.length > 0) {
+            throw new Error(`A Tuist sandbox created from a snapshot takes ${fixed.join(', ')} from the snapshot; omit them.`);
+          }
+        }
         const body = Object.fromEntries(
           Object.entries({
-            platform,
+            snapshot_id: options.snapshotId,
+            platform: fromSnapshot ? undefined : platformOf(config, options),
             name: options.name,
             labels: labelsOf(options.metadata),
             template: options.templateId ?? options.template,
@@ -583,6 +626,62 @@ const provider = defineProvider<TuistSandbox, TuistConfig>({
         readdir: (sandbox, path): Promise<FileEntry[]> => shellFs(sandbox).readdir(path),
         exists: (sandbox, path) => shellFs(sandbox).exists(path),
         remove: (sandbox, path) => shellFs(sandbox).remove(path),
+      },
+    },
+
+    snapshot: {
+      // Saving pauses a running sandbox, copies its disks and resumes it;
+      // memory and processes are not kept, and a restore is a new sandbox.
+      capabilities: { scope: 'rootfs', memory: false, destroysSource: false, source: 'kept', fork: true, readiness: 'eventual' },
+
+      create: async (config, instanceId, options: CreateSnapshotOptions = {}) => {
+        const client = new TuistClient(config);
+        const record = await client.request<TuistSnapshotRecord>(
+          'POST',
+          `/${encodeURIComponent(instanceId)}/snapshots`,
+          options.name ? { name: options.name } : {},
+        );
+        return toSnapshot(record);
+      },
+
+      list: async (config, options: ListSnapshotsOptions = {}) => {
+        const client = new TuistClient(config);
+        const instanceId = options.instanceId ?? options.sandboxId;
+        const snapshots: Snapshot[] = [];
+        for (let page = 1; ; page += 1) {
+          const response = await client.request<{
+            snapshots: TuistSnapshotRecord[];
+            pagination_metadata: { has_next_page: boolean };
+          }>('GET', `/snapshots?page=${page}&page_size=100`);
+          for (const record of response.snapshots) {
+            if (instanceId !== undefined && record.sandbox_id !== instanceId) continue;
+            snapshots.push(toSnapshot(record));
+            if (options.limit !== undefined && snapshots.length >= options.limit) return snapshots;
+          }
+          if (!response.pagination_metadata.has_next_page) return snapshots;
+        }
+      },
+
+      delete: async (config, snapshotId) => {
+        const client = new TuistClient(config);
+        try {
+          await client.send('DELETE', `/snapshots/${encodeURIComponent(snapshotId)}`);
+        } catch (error) {
+          if (!(error instanceof TuistAPIError && error.status === 404)) throw error;
+        }
+      },
+
+      waitUntilReady: async (config, snapshotId, { timeoutMs = 600_000 } = {}) => {
+        const client = new TuistClient(config);
+        const giveUpAt = Date.now() + timeoutMs;
+        while (true) {
+          const record = await client.request<TuistSnapshotRecord>('GET', `/snapshots/${encodeURIComponent(snapshotId)}`);
+          if (record.status === 'ready') return;
+          if (Date.now() >= giveUpAt) {
+            throw new Error(`Tuist snapshot ${snapshotId} was not ready after ${Math.round(timeoutMs / 1000)} s.`);
+          }
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+        }
       },
     },
   },

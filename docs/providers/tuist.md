@@ -112,10 +112,19 @@ interface TuistConfig {
 
 Every Linux sandbox boots with 16 vCPUs and bursts into idle cores past its guarantee. Combining `sizeClass` with native `vcpus`, `memoryMb` or `guaranteedVcpus` throws `InstanceSizeError` with code `conflict`.
 
+## Snapshots
+
+```typescript
+const snapshot = await provider.snapshot.create(sandbox.instanceId, { name: 'deps-installed' });
+await provider.snapshot.waitUntilReady(snapshot.id);
+const copy = await provider.instances.create({ snapshotId: snapshot.id });
+```
+
+A snapshot holds the sandbox's disks, not its memory, so processes start fresh in a sandbox created from it. Saving pauses a running sandbox, copies its disks and resumes it. A snapshot is `saving` until it can be restored; `waitUntilReady` polls until it is `ready`. One snapshot can seed any number of sandboxes. A sandbox created from a snapshot takes its platform, template and disk from it, so `platform`, `templateId`, `xcodeVersion`, `osVersion`, `repository` and `workspaceGb` are refused next to `snapshotId`. Snapshots expire after 7 days, and an account keeps at most 20.
+
 ## Limitations
 
 - `getUrl()` returns a URL that carries the port's access token; treat it as a secret. Pass `public: true` for a link anyone can open.
 - Non-streaming commands return at most 1 MiB of stdout and stderr each; stream larger output.
 - `name` must be unique among the account's sandboxes that aren't deleted; a taken name fails with a `name_taken` error. Only string `metadata` values are kept, as labels.
-- `snapshotId` is not supported. macOS sandboxes can boot from a repository prebuild with `repository`.
 - `timeout` sets the sandbox lifetime, from 5 minutes to 24 hours (default 2 hours). When it ends the sandbox is paused and archived, keeping its files.

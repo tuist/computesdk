@@ -108,7 +108,17 @@ Every Linux sandbox boots with 16 vCPUs and bursts into idle cores past its guar
 - `name` names the sandbox, unique per account until it is deleted; a taken name fails with a `name_taken` error that says it already exists. Names start with a letter or digit and use letters, digits, `.`, `_` and `-`, up to 128 characters.
 - String values of `metadata` become Tuist labels (up to 32); other values are dropped. Names and labels can't be changed after create.
 
+## Snapshots
+
+```typescript
+const snapshot = await provider.snapshot.create(sandbox.instanceId, { name: 'deps-installed' });
+await provider.snapshot.waitUntilReady(snapshot.id);
+const copy = await provider.instances.create({ snapshotId: snapshot.id });
+```
+
+A snapshot holds the sandbox's disks, not its memory, so processes start fresh in a sandbox created from it. Saving pauses a running sandbox, copies its disks and resumes it. A snapshot is `saving` until it can be restored; `waitUntilReady` polls until it is `ready`. One snapshot can seed any number of sandboxes. A sandbox created from a snapshot takes its platform, template and disk from it, so `platform`, `templateId`, `xcodeVersion`, `osVersion`, `repository` and `workspaceGb` are refused next to `snapshotId`. Snapshots expire after 7 days, and an account keeps at most 20.
+
 ## Limitations
 
 - `exec` caps stdout and stderr at 1 MiB each. Use streaming for commands with more output.
-- No snapshots of arbitrary sandboxes: `snapshotId` is refused. macOS sandboxes can boot from a repository prebuild instead.
+- Snapshots keep disks only, and there is no in-place restore: create a new sandbox from the snapshot.
