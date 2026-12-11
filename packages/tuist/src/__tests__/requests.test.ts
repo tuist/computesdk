@@ -1,0 +1,138 @@
+/**
+ * Request shaping against a stubbed fetch, so it runs without credentials.
+ *
+ * Ways the adapter could go wrong, each covered below:
+ * - A size class boots a shape other than the one declared, or a Linux class is
+ *   left at the default quarter-vCPU-per-GiB guarantee instead of its vCPUs.
+ * - xs/sm (1 vCPU) or 2xl/3xl claimed on Linux, or a non-8-vCPU class on macOS.
+ * - sizeClass combined with native vcpus silently picks one.
+ * - `timeout` sent as milliseconds where the API takes `lifetime_seconds`, or
+ *   outside the API's 5 minute to 24 hour range.
+ * - create `envs` dropped from later commands, or env/cwd applied only to the
+ *   first part of a compound command.
+ * - A missing sandbox throws from getById/destroy instead of null/no-op.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { tuist } from '../index';
+
+const record = (body: Record<string, unknown> = {}) => ({
+  id: '11111111-1111-1111-1111-111111111111',
+  state: 'running',
+  platform: body.platform ?? 'linux',
+  template: 'default',
+  vcpus: 16,
+  memory_mb: body.memory_mb ?? 4096,
+  workspace_gb: 10,
+  inserted_at: '2026-12-10T00:00:00Z',
+});
+
+function stubApi() {
+  const calls: Array<{ method: string; url: string; body: any }> = [];
+  const fetch = vi.fn(async (url: string, init: RequestInit = {}) => {
+    const method = init.method ?? 'GET';
+    const body = typeof init.body === 'string' ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url: String(url), body });
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/sandboxes') && method === 'POST') return Response.json(record(body), { status: 201 });
+    if (path.endsWith('/exec')) return Response.json({ stdout: 'ok\n', stderr: '', exit_code: 0 });
+    if (path.includes('/missing')) return Response.json({ code: 'not_found', message: 'Sandbox not found.' }, { status: 404 });
+    return new Response(null, { status: 204 });
+  });
+  return { calls, provider: tuist({ token: 'tuist_test', accountHandle: 'acme', baseUrl: 'https://tuist.test', fetch: fetch as unknown as typeof globalThis.fetch }) };
+}
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe('Tuist size classes', () => {
+  it('lists Linux md/lg/xl and macOS xl only, without credentials', () => {
+    vi.stubEnv('TUIST_TOKEN', '');
+    const supported = (platform?: 'darwin') =>
+      tuist({ platform }).sizes.list().filter((r) => r.status === 'supported').map((r) => r.requested.sizeClass);
+    expect(supported()).toEqual(['md', 'lg', 'xl']);
+    expect(supported('darwin')).toEqual(['xl']);
+  });
+
+  it.each([['md', 2, 4096], ['lg', 4, 8192], ['xl', 8, 16384]] as const)(
+    'creates %s with its vCPUs guaranteed',
+    async (sizeClass, vcpus, memory) => {
+      const { calls, provider } = stubApi();
+      await provider.instances.create({ sizeClass });
+      expect(calls[0].body).toMatchObject({ platform: 'linux', vcpus, memory_mb: memory, guaranteed_vcpus: vcpus });
+      expect(calls[0].body).not.toHaveProperty('sizeClass');
+    },
+  );
+
+  it('creates macOS xl as the 8 vCPU, 16 GiB shape', async () => {
+    const { calls, provider } = stubApi();
+    await provider.instances.create({ sizeClass: 'xl', platform: 'darwin' } as any);
+    expect(calls[0].body).toEqual({ platform: 'darwin', vcpus: 8, memory_mb: 16384, wait_for_capacity: false });
+  });
+
+  it.each([
+    [{ sizeClass: 'sm' }, 'unsupported'],
+    [{ sizeClass: '2xl' }, 'unsupported'],
+    [{ sizeClass: 'lg', platform: 'darwin' }, 'unsupported'],
+    [{ sizeClass: 'md', vcpus: 2 }, 'conflict'],
+  ])('rejects %j with %s before any request', async (options, code) => {
+    const { calls, provider } = stubApi();
+    await expect(provider.instances.create(options as any)).rejects.toMatchObject({ code });
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('Tuist requests', () => {
+  it('sends timeout as a lifetime in seconds within the API range', async () => {
+    const { calls, provider } = stubApi();
+    await provider.instances.create({ timeout: 90_000 });
+    await provider.instances.create({ timeout: 3_600_000 });
+    await provider.instances.create({ timeout: 7 * 86_400_000 });
+    expect(calls.map((c) => c.body.lifetime_seconds)).toEqual([300, 3600, 86400]);
+  });
+
+  it('applies create envs and per-command env and cwd to the whole command', async () => {
+    const { calls, provider } = stubApi();
+    const sandbox = await provider.instances.create({ envs: { A: 'one' } });
+    await sandbox.runCommand('echo $A; echo $B', { env: { B: 'x y' }, cwd: '/tmp' });
+    const exec = calls.find((c) => c.url.endsWith('/exec'))!;
+    expect(exec.url).toBe('https://tuist.test/api/accounts/acme/sandboxes/11111111-1111-1111-1111-111111111111/exec');
+    expect(exec.body.command).toBe('export A="one"; export B="x y"; cd "/tmp" || exit 1; echo $A; echo $B');
+  });
+
+  it('fails fast on a full fleet or limit so ComputeSDK can fall back, and retries only the per-minute limit', async () => {
+    const statuses = [
+      [429, 'rate_limited', '0'],
+      [429, 'account_limit', '300'],
+    ] as const;
+    let n = 0;
+    const bodies: any[] = [];
+    const fetch = vi.fn(async (_url: string, init: RequestInit = {}) => {
+      bodies.push(JSON.parse(String(init.body)));
+      const [status, code, retryAfter] = statuses[Math.min(n++, statuses.length - 1)];
+      return Response.json({ code, message: code }, { status, headers: { 'retry-after': retryAfter } });
+    });
+    const provider = tuist({ token: 't', accountHandle: 'acme', fetch: fetch as unknown as typeof globalThis.fetch });
+    await expect(provider.instances.create()).rejects.toMatchObject({ status: 429, code: 'account_limit' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(bodies.every((b) => b.wait_for_capacity === false)).toBe(true);
+    let waitBody: any;
+    const waiting = tuist({
+      token: 't',
+      accountHandle: 'acme',
+      waitForCapacity: true,
+      fetch: (async (_url: string, init: RequestInit = {}) => {
+        waitBody = JSON.parse(String(init.body));
+        return Response.json(record(), { status: 201 });
+      }) as unknown as typeof globalThis.fetch,
+    });
+    await waiting.instances.create();
+    expect(waitBody.wait_for_capacity).toBe(true);
+  });
+
+  it('answers null and no-op for a sandbox that does not exist', async () => {
+    const { provider } = stubApi();
+    expect(await provider.instances.getById('missing')).toBeNull();
+    await expect(provider.instances.destroy('missing')).resolves.toBeUndefined();
+  });
+});
